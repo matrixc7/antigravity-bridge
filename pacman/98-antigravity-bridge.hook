@@ -1,0 +1,35 @@
+# Pacman PostTransaction Hook 模板：antigravity-bridge
+# 适用发行版：Arch Linux / EndeavourOS / CachyOS
+#
+# 安装至 /etc/pacman.d/hooks/ 前的重要安全与顺序说明：
+#
+# 1. 字典序与多工具协同顺序：
+#    本 Hook 编号为 98，按字典序在 99-antigravity-uipatch.hook 之前执行。
+#    当 pacman 升级或重装 antigravity 覆盖 /opt/Antigravity/resources/app.asar 后：
+#      - 98-antigravity-bridge.hook 先记录新版原厂 app.asar 备份并仅修补 dist/lsDefaults.js；
+#      - 99-antigravity-uipatch.hook 随后以含 dist/lsDefaults.js 补丁的归档刷新自身备份并追加修补 dist/languageServer.js。
+#    两条补丁互不干扰且可逆序无损还原。
+#
+# 2. Root 权限信任边界（切勿指向普通用户可写目录）：
+#    libalpm 以 root 身份通过 execv(3) 直接执行命令，不会展开 ~ 或 $HOME。
+#    脚本及其同级 src/ 与 package.json 以及所有物理祖先目录均必须归属 root:root 且不可被组/他写。
+#    请先将仓库安装至系统只读路径，再通过 pacman-hook --write 执行安全审计后写入：
+#      sudo install -d -o root -g root -m 0755 /usr/local/lib/antigravity-bridge
+#      sudo cp -a /home/alice/antigravity-bridge/{package.json,bin,src} /usr/local/lib/antigravity-bridge/
+#      sudo chown -R root:root /usr/local/lib/antigravity-bridge
+#      sudo chmod -R go-w /usr/local/lib/antigravity-bridge
+#      sudo node /usr/local/lib/antigravity-bridge/bin/antigravity-bridge.mjs pacman-hook \
+#        --user alice \
+#        --script-path /usr/local/lib/antigravity-bridge/bin/antigravity-bridge.mjs \
+#        --write /etc/pacman.d/hooks/98-antigravity-bridge.hook
+
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = opt/Antigravity/resources/app.asar
+
+[Action]
+Description = Synchronizing antigravity-bridge (ASAR endpoint hook)...
+When = PostTransaction
+Exec = /usr/bin/node /usr/local/lib/antigravity-bridge/bin/antigravity-bridge.mjs sync --user YOUR_USERNAME --quiet

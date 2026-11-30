@@ -1,0 +1,20 @@
+[Unit]
+Description=antigravity-bridge local loopback model proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 请将路径替换为本机 antigravity-bridge 仓库或系统安装目录的绝对路径。
+ExecStart=/usr/bin/node %h/antigravity-bridge/bin/antigravity-bridge.mjs serve
+# 如上游官方流量或外部公网模型需要走代理，请取消下一行注释或在 config.json 中填写 upstreamProxy。
+# Environment="HTTPS_PROXY=http://127.0.0.1:7890"
+# 如在 config.json 中使用 "env:OPENAI_API_KEY" 等引用，可通过独立的 0600 环境文件注入密钥：
+# EnvironmentFile=-%h/.config/antigravity-bridge/env
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

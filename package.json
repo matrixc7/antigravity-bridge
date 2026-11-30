@@ -1,0 +1,17 @@
+{
+  "name": "antigravity-bridge",
+  "version": "0.1.0",
+  "description": "Zero-dependency local loopback bridge bringing third-party models natively into Antigravity Desktop (Linux) via native Responses, Chat Completions, Anthropic Messages, and Gemini protocols.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "bin": {
+    "antigravity-bridge": "./bin/antigravity-bridge.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "start": "node ./bin/antigravity-bridge.mjs serve"
+  }
+}
