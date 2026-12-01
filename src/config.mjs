@@ -62,29 +62,29 @@ export function parseListenAddress(raw = DEFAULT_LISTEN) {
   if (trimmed.startsWith('[')) {
     const closeIdx = trimmed.indexOf(']');
     if (closeIdx < 0 || trimmed[closeIdx + 1] !== ':') {
-      throw new ConfigError(`Invalid IPv6 listen address: ${raw}`);
+      throw new ConfigError('listen must be a valid IPv6 "[::1]:port" loopback address');
     }
     host = trimmed.slice(1, closeIdx);
     portText = trimmed.slice(closeIdx + 2);
   } else {
     const colonIdx = trimmed.lastIndexOf(':');
     if (colonIdx <= 0 || trimmed.indexOf(':') !== colonIdx) {
-      throw new ConfigError(`Invalid listen address (expected host:port): ${raw}`);
+      throw new ConfigError('listen must be a valid "host:port" loopback address');
     }
     host = trimmed.slice(0, colonIdx);
     portText = trimmed.slice(colonIdx + 1);
   }
   if (!isLoopbackHost(host)) {
     throw new ConfigError(
-      `listen host "${host}" is not a loopback address; only 127.0.0.1, localhost, or [::1] is permitted`
+      'listen host is not a loopback address; only 127.0.0.0/8, localhost, or [::1] is permitted'
     );
   }
   if (!/^\d+$/.test(portText)) {
-    throw new ConfigError(`Invalid listen port in "${raw}"`);
+    throw new ConfigError('listen port must be a valid integer between 0 and 65535');
   }
   const port = Number(portText);
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
-    throw new ConfigError(`listen port must be between 0 and 65535 (got ${port})`);
+    throw new ConfigError('listen port must be between 0 and 65535');
   }
   const formattedHost = host.includes(':') ? `[${host}]` : host;
   return {
@@ -104,7 +104,7 @@ function validateUpstreamCloudEndpoint(raw) {
   try {
     url = new URL(value.trim());
   } catch {
-    throw new ConfigError(`Invalid upstreamCloudEndpoint URL: ${value}`);
+    throw new ConfigError('upstreamCloudEndpoint must be a valid URL origin');
   }
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopbackHost(url.hostname))) {
     throw new ConfigError('upstreamCloudEndpoint must use HTTPS or loopback HTTP');
@@ -127,10 +127,10 @@ function validateUpstreamProxy(raw) {
   try {
     url = new URL(trimmed);
   } catch {
-    throw new ConfigError(`Invalid upstreamProxy URL: ${raw}`);
+    throw new ConfigError('upstreamProxy must be a valid http: or https: URL');
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new ConfigError(`upstreamProxy must use http: or https: (got ${url.protocol})`);
+    throw new ConfigError('upstreamProxy must use http: or https:');
   }
   return trimmed;
 }
@@ -143,7 +143,7 @@ function validateHeaders(rawHeaders, providerName) {
   const out = {};
   for (const [name, value] of Object.entries(rawHeaders)) {
     if (!HEADER_NAME_RE.test(name)) {
-      throw new ConfigError(`providers.${providerName}.headers has invalid header name: ${JSON.stringify(name)}`);
+      throw new ConfigError(`providers.${providerName}.headers has an invalid header name`);
     }
     const lower = name.toLowerCase();
     if (FORBIDDEN_CUSTOM_HEADERS.has(lower)) {
@@ -188,7 +188,7 @@ function validateProvider(name, raw) {
     if (raw.apiKey.startsWith('env:')) {
       const envName = raw.apiKey.slice(4);
       if (!ENV_NAME_RE.test(envName)) {
-        throw new ConfigError(`providers.${name}.apiKey has invalid env reference "${raw.apiKey}"`);
+        throw new ConfigError(`providers.${name}.apiKey must reference a valid env:VAR_NAME`);
       }
     }
     apiKey = raw.apiKey;
@@ -225,7 +225,7 @@ function validateThinkingBudgets(raw, ctx) {
   const out = {};
   for (const [k, v] of Object.entries(raw)) {
     if (!EFFORT_RE.test(k)) {
-      throw new ConfigError(`${ctx}.thinkingBudgets has invalid effort key "${k}"`);
+      throw new ConfigError(`${ctx}.thinkingBudgets has an invalid effort key`);
     }
     if (!Number.isInteger(v) || v < 0) {
       throw new ConfigError(`${ctx}.thinkingBudgets.${k} must be a non-negative integer`);
@@ -241,7 +241,7 @@ function validateModel(raw, index, providers) {
     throw new ConfigError(`${ctx} must be an object`);
   }
   if (typeof raw.id !== 'string' || !MODEL_ID_RE.test(raw.id)) {
-    throw new ConfigError(`${ctx}.id must match ${MODEL_ID_RE} (got ${JSON.stringify(raw.id)})`);
+    throw new ConfigError(`${ctx}.id must match ${MODEL_ID_RE}`);
   }
   if (typeof raw.label !== 'string' || !raw.label.trim()) {
     throw new ConfigError(`${ctx}.label must be a non-empty string`);
@@ -249,15 +249,13 @@ function validateModel(raw, index, providers) {
   const label = raw.label.trim();
 
   if (typeof raw.provider !== 'string' || !(raw.provider in providers)) {
-    throw new ConfigError(`${ctx}.provider "${raw.provider}" is not defined in providers`);
+    throw new ConfigError(`${ctx}.provider is not defined in providers`);
   }
   if (typeof raw.model !== 'string' || !raw.model.trim()) {
     throw new ConfigError(`${ctx}.model must be a non-empty string`);
   }
   if (typeof raw.protocol !== 'string' || !VALID_PROTOCOLS.has(raw.protocol)) {
-    throw new ConfigError(
-      `${ctx}.protocol must be one of ${[...VALID_PROTOCOLS].join(', ')} (got ${JSON.stringify(raw.protocol)})`
-    );
+    throw new ConfigError(`${ctx}.protocol must be one of ${[...VALID_PROTOCOLS].join(', ')}`);
   }
   if (!Number.isInteger(raw.contextTokens) || raw.contextTokens < 1024 || raw.contextTokens > 20_000_000) {
     throw new ConfigError(`${ctx}.contextTokens must be an integer between 1024 and 20000000`);
@@ -277,7 +275,7 @@ function validateModel(raw, index, providers) {
     const seenEfforts = new Set();
     for (const effort of raw.efforts) {
       if (typeof effort !== 'string' || !EFFORT_RE.test(effort)) {
-        throw new ConfigError(`${ctx}.efforts contains invalid value: ${JSON.stringify(effort)}`);
+        throw new ConfigError(`${ctx}.efforts contains an invalid effort value`);
       }
       if (seenEfforts.has(effort)) {
         throw new ConfigError(`${ctx}.efforts contains duplicate value "${effort}"`);
@@ -296,7 +294,7 @@ function validateModel(raw, index, providers) {
     roles = [];
     for (const role of raw.roles) {
       if (typeof role !== 'string' || !VALID_ROLES.has(role)) {
-        throw new ConfigError(`${ctx}.roles contains invalid role: ${JSON.stringify(role)}`);
+        throw new ConfigError(`${ctx}.roles contains an invalid role (expected orchestrator or executor)`);
       }
       if (!seenRoles.has(role)) {
         seenRoles.add(role);
@@ -427,7 +425,7 @@ export function resolveApiKey(rawKey, env = process.env) {
   if (rawKey.startsWith('env:')) {
     const varName = rawKey.slice(4);
     if (!ENV_NAME_RE.test(varName)) {
-      throw new ConfigError(`Invalid environment variable reference: ${rawKey}`);
+      throw new ConfigError('Invalid environment variable reference for apiKey (expected env:VAR_NAME)');
     }
     resolved = env[varName];
     if (!resolved) {
@@ -449,13 +447,14 @@ export function loadConfigFile(filePath, { listenOverride } = {}) {
   try {
     text = fs.readFileSync(filePath, 'utf8');
   } catch (err) {
-    throw new ConfigError(`Unable to read config file ${filePath}: ${err.message}`);
+    throw new ConfigError(`Unable to read config file ${filePath}: ${err.code || 'read_error'}`);
   }
   let parsed;
   try {
     parsed = JSON.parse(text);
   } catch (err) {
-    throw new ConfigError(`Invalid JSON in config file ${filePath}: ${err.message}`);
+    const loc = /\b(?:at position \d+|line \d+ column \d+)\b/i.exec(err.message || '')?.[0];
+    throw new ConfigError(`Invalid JSON syntax in config file ${filePath}${loc ? ` (${loc})` : ''}`);
   }
   if (listenOverride) {
     parsed = { ...parsed, listen: listenOverride };

@@ -67,7 +67,7 @@ export function normalizeBaseUrl(baseUrl) {
   try {
     url = new URL(baseUrl);
   } catch {
-    throw new Error(`Invalid baseUrl: ${baseUrl}`);
+    throw new Error('Invalid baseUrl (expected a valid https:// or loopback http:// URL)');
   }
   const local = isLoopbackHost(url.hostname);
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) {
@@ -480,10 +480,10 @@ export function resolveProxyUrl(targetUrl, { upstreamProxy, env = process.env } 
   try {
     parsed = new URL(rawProxy);
   } catch {
-    throw new Error(`Invalid upstream proxy URL: ${rawProxy}`);
+    throw new Error('Invalid upstream proxy URL');
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Unsupported upstream proxy protocol "${parsed.protocol}" (expected http: or https:)`);
+    throw new Error('Unsupported upstream proxy protocol (expected http: or https:)');
   }
   return parsed;
 }
@@ -838,18 +838,32 @@ export async function postStream(
   }
 }
 
-export async function httpError(response) {
-  let detail = '';
-  try {
-    const body = await response.text();
-    try {
-      const parsed = JSON.parse(body);
-      detail = parsed.error?.message || parsed.message || (typeof parsed.error === 'string' ? parsed.error : '');
-    } catch {
-      detail = body.trim();
-    }
-  } catch {
-    // Ignore body read error when building status message.
-  }
-  return new Error(`Model provider returned HTTP ${response.status}${detail ? `: ${detail.slice(0, 500)}` : ''}`);
+const HTTP_STATUS_CATEGORIES = {
+  400: 'bad_request', 401: 'authentication_failed', 403: 'permission_denied',
+  404: 'not_found', 408: 'request_timeout', 429: 'rate_limited',
+};
+const SAFE_STREAM_CATEGORIES = new Set([
+  'authentication_error', 'invalid_api_key', 'permission_error', 'rate_limit_error',
+  'overloaded_error', 'invalid_request_error', 'not_found_error', 'server_error',
+  'api_error', 'context_length_exceeded', 'insufficient_quota', 'model_not_found',
+  'UNAUTHENTICATED', 'PERMISSION_DENIED', 'RESOURCE_EXHAUSTED', 'INVALID_ARGUMENT',
+  'NOT_FOUND', 'INTERNAL', 'UNAVAILABLE', 'DEADLINE_EXCEEDED',
+]);
+
+function httpStatusCategory(status) {
+  return HTTP_STATUS_CATEGORIES[status] ||
+    (status >= 400 && status < 500 ? 'client_error' : status >= 500 && status < 600 ? 'server_error' : 'unexpected_status');
+}
+
+export async function httpError(response, protocol) {
+  try { await response.text(); } catch {}
+  return new Error(`Model provider${protocol ? ` (${protocol})` : ''} returned HTTP ${response.status} (${httpStatusCategory(response.status)})`);
+}
+
+export function streamError(protocol, errObj) {
+  const hit = [errObj?.type, errObj?.code, errObj?.status].find(
+    (v) => (typeof v === 'string' && SAFE_STREAM_CATEGORIES.has(v)) || (typeof v === 'number' && v >= 400 && v < 600)
+  );
+  const category = typeof hit === 'number' ? httpStatusCategory(hit) : hit || 'upstream_stream_error';
+  return new Error(`Upstream ${protocol} stream error (${category})`);
 }

@@ -1,4 +1,4 @@
-import { httpError, joinApiPath, postStream, sseData } from '../wire.mjs';
+import { httpError, joinApiPath, postStream, sseData, streamError } from '../wire.mjs';
 
 const STANDARD_THINKING_LEVELS = new Set(['minimal', 'low', 'medium', 'high']);
 
@@ -99,12 +99,16 @@ export async function generateGemini({
     },
     { fetch: customFetch, upstreamProxy, env, tlsOptions, delay: retryDelay, logger }
   );
-  if (!response.ok) throw await httpError(response);
+  if (!response.ok) throw await httpError(response, 'gemini');
   if (!response.body) throw new Error('The model provider returned an empty response');
 
   let receivedChunks = 0;
+  let finished = false;
   for await (const data of sseData(response.body)) {
-    if (data === '[DONE]') break;
+    if (data === '[DONE]') {
+      if (receivedChunks > 0) finished = true;
+      break;
+    }
     let event;
     try {
       event = JSON.parse(data);
@@ -112,15 +116,25 @@ export async function generateGemini({
       throw new Error('The model provider returned invalid Gemini SSE JSON');
     }
     if (event.error) {
-      const detail = event.error?.message || JSON.stringify(event.error);
-      throw new Error(`Gemini stream error: ${String(detail).slice(0, 500)}`);
+      throw streamError('gemini', event.error);
     }
     const chunk = event.response && typeof event.response === 'object' ? event.response : event;
+    const hasFinish = (chunk.candidates || []).some(
+      (c) => typeof c?.finishReason === 'string' && c.finishReason && c.finishReason !== 'FINISH_REASON_UNSPECIFIED'
+    );
+    const hasBlock =
+      typeof chunk.promptFeedback?.blockReason === 'string' &&
+      chunk.promptFeedback.blockReason &&
+      chunk.promptFeedback.blockReason !== 'BLOCK_REASON_UNSPECIFIED';
+    if (hasFinish || hasBlock) finished = true;
     receivedChunks += 1;
     await onChunk(chunk);
   }
   if (!receivedChunks) {
     throw new Error('The Gemini stream ended without returning any chunks');
+  }
+  if (!finished) {
+    throw new Error('The Gemini stream ended before a finish reason');
   }
   return { cacheWriteTokens: 0 };
 }

@@ -60,7 +60,7 @@ src/
 ├── catalog.mjs                 SlotTable (M1200..M1650)、fetchAvailableModels 与 listExperiments 注入
 ├── proxy.mjs                   127.0.0.1 环回 HTTP 服务、路由分发与官方流量代理转发
 ├── wire.mjs                    Gemini 消息/Schema 清洗、SSE 解析、瞬态重试与 HTTP CONNECT 隧道
-├── signatures.mjs              跨模型推理/思考签名隔离存储（LRU 0600）
+├── signatures.mjs              跨模型推理/思考签名隔离存储（进程内 LRU，启动时清除旧落盘）
 ├── stability.mjs               OpenAI Responses PromptStability（工具超集 + 段落差分）
 ├── diagnostics.mjs             脱敏结构统计、前缀哈希漂移与缓存命中 JSONL 日志
 ├── asar.mjs                    尾部追加式 ASAR 补丁器、条目级校验、原子写入与 Root 审计
@@ -97,8 +97,8 @@ src/
   - 沿物理 `realpath` 逐级向上校验所有祖先目录归属 `root:root` 且不可被组/他写（`(mode & 0o022) === 0`）。
   - 同时递归审计安装目录下同级 `src/` 与 `package.json`，确保 Hook 执行期间加载的全部模块均无法被普通用户篡改。
 - **文件权限与隐私边界**
-  - 所有运行状态、槽位表、签名表、工具超集、备份目录与诊断日志目录均以 `0700` 创建，数据文件均以 `0600` 写入。
-  - `bridge-summary.json` 与 `external-calls.jsonl` 仅记录端点计数、状态码、角色骨架、段落/工具 8 位 SHA-256 哈希、纯 ASCII 标题/标签名与 Token/缓存统计，绝不记录用户提示词正文、模型回复内容、工具参数、HTTP 请求头或任何凭据。
+  - 本项目创建的运行状态目录、槽位表、工具超集、备份目录与诊断日志目录均以 `0700` 创建，数据文件均以 `0600` 写入；回放签名仅保留在进程内存中，不写入磁盘（启动时若存在旧版 `signatures.json`，会读入内存后以空表原子重写，此后不再落盘；重启后不可用的签名按协议既有降级路径处理，不宣称跨重启等价）。
+  - `bridge-summary.json` 与 `external-calls.jsonl` 仅记录端点计数、状态码、角色骨架、段落 8 位 SHA-256 哈希与字符长度、工具名称与 8 位哈希以及 Token/缓存统计，不提取系统指令标题或标签原文，也不记录用户提示词正文、模型回复内容、工具参数、HTTP 请求头或任何凭据。
 
 ---
 
@@ -117,7 +117,7 @@ rm -rf "$TMP_HOME"
 
 - 配置校验、防回环外监听、防重名标签/变体碰撞与热读容错（`test/config.test.mjs`）。
 - 槽位持久化、物理窗口注入与前端 `eX()` 扩展档位过滤仿真（`test/catalog.test.mjs`）。
-- 跨模型签名隔离与 LRU 淘汰（`test/signatures.test.mjs`）。
+- 跨模型签名隔离、进程内存储与 LRU 淘汰（`test/signatures.test.mjs`）。
 - `PromptStability` 工具超集、TTL 清理与系统段落差分（`test/stability.test.mjs`）。
 - Schema 清洗、无 ID 工具结果配对、多模态结果回传、SSE 拆包、瞬态重试与本地 TLS + HTTP `CONNECT` 代理隧道（`test/wire.test.mjs`）。
 - 四路原生适配器请求构造、流式解析、用量汇总与加密/签名回放（`test/adapters.test.mjs`）。

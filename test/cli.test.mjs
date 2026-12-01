@@ -175,4 +175,50 @@ describe('CLI subcommands (init / probe / help / version)', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('redacts credentials from invalid config errors and upstream 401 probe failures while keeping env hints', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bridge-cli-redact-'));
+    const secretInUrl = 'sk-synth-url-secret-98765';
+    const secretInEnv = 'sk-synth-env-secret-43210';
+    const mock401 = http.createServer((_req, res) => {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: `Invalid key provided: ${secretInEnv}` } }));
+    });
+    await new Promise((r) => mock401.listen(0, '127.0.0.1', r));
+    try {
+      const badUrlCfg = path.join(tmpDir, 'bad-url.json');
+      fs.writeFileSync(badUrlCfg, JSON.stringify({ providers: { p: { baseUrl: secretInUrl } }, models: [] }), 'utf8');
+      const serveRes = await runCli(['serve', '--config', badUrlCfg]);
+      assert.equal(serveRes.code, 2);
+      assert.match(serveRes.stderr, /providers\.p\.baseUrl/);
+      assert.ok(!(serveRes.stdout + serveRes.stderr).includes(secretInUrl));
+
+      const badJsonCfg = path.join(tmpDir, 'bad-json.json');
+      fs.writeFileSync(badJsonCfg, `{"providers":{"p":{"apiKey":"${secretInUrl}"`, 'utf8');
+      const badJsonRes = await runCli(['serve', '--config', badJsonCfg]);
+      assert.equal(badJsonRes.code, 2);
+      assert.ok(!(badJsonRes.stdout + badJsonRes.stderr).includes(secretInUrl));
+
+      const probeCfg = path.join(tmpDir, 'probe-401.json');
+      fs.writeFileSync(
+        probeCfg,
+        JSON.stringify({
+          providers: { local: { baseUrl: `http://127.0.0.1:${mock401.address().port}`, apiKey: 'env:SYNTH_PROBE_KEY' } },
+          models: [{ id: 'm1', label: 'M1', provider: 'local', model: 'gpt-5', protocol: 'responses', contextTokens: 100000, maxOutputTokens: 8192 }],
+        }),
+        'utf8'
+      );
+      const probe401 = await runCli(['probe', '--config', probeCfg], { SYNTH_PROBE_KEY: secretInEnv });
+      assert.equal(probe401.code, 1);
+      assert.match(probe401.stdout, /HTTP 401 \(authentication_failed\)/);
+      assert.ok(!(probe401.stdout + probe401.stderr).includes(secretInEnv));
+
+      const probeMissingEnv = await runCli(['probe', '--config', probeCfg], { SYNTH_PROBE_KEY: '' });
+      assert.equal(probeMissingEnv.code, 1);
+      assert.match(probeMissingEnv.stdout, /SYNTH_PROBE_KEY/);
+    } finally {
+      await new Promise((r) => mock401.close(r));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

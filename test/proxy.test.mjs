@@ -329,7 +329,8 @@ describe('Loopback proxy server end-to-end integration', () => {
         },
       });
       assert.equal(genFail.status, 400);
-      assert.ok(genFail.text.includes('upstream exploded'));
+      assert.match(genFail.text, /HTTP 500 \(server_error\)/);
+      assert.ok(!genFail.text.includes('upstream exploded'));
 
       // 8. Official model still passes straight through to Google with original Google OAuth token!
       const genOfficial = await httpRequest(`${bridge.url}${GENERATE_PATH}?alt=sse`, {
@@ -895,6 +896,117 @@ describe('Loopback proxy server end-to-end integration', () => {
         connectProxy.closeAllConnections();
         await new Promise((r) => connectProxy.close(r));
       }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('excludes system prompt Markdown headings from diagnostics while preserving section hashes, lengths, and usage', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bridge-diag-heading-'));
+    const dataDir = path.join(tmpDir, 'data');
+    const mockUpstream = http.createServer(async (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] })}\n\n` +
+          `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 80 } } })}\n\n` +
+          'data: [DONE]\n\n'
+      );
+    });
+    await new Promise((r) => mockUpstream.listen(0, '127.0.0.1', r));
+    const config = validateConfig({
+      listen: '127.0.0.1:0',
+      diagnostics: true,
+      providers: { local: { baseUrl: `http://127.0.0.1:${mockUpstream.address().port}` } },
+      models: [{ id: 'c1', label: 'C1', provider: 'local', model: 'm1', protocol: 'chat', contextTokens: 100000, maxOutputTokens: 8192 }],
+    });
+    const bridge = await startBridgeServer({ config, dataDir });
+    try {
+      const heading = '## Confidential Project Alpha';
+      const res = await httpRequest(`${bridge.url}${GENERATE_PATH}?alt=sse`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: {
+          model: 'agy-ext-c1',
+          request: {
+            systemInstruction: { parts: [{ text: `${heading}\nInternal instruction body.` }] },
+            contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+          },
+        },
+      });
+      assert.equal(res.status, 200);
+      bridge.diagnostics.flush();
+      const summaryText = fs.readFileSync(path.join(dataDir, 'bridge-summary.json'), 'utf8');
+      const callsText = fs.readFileSync(path.join(dataDir, 'external-calls.jsonl'), 'utf8');
+      assert.ok(!summaryText.includes(heading) && !callsText.includes(heading));
+      const summary = JSON.parse(summaryText);
+      const endpoint = summary.endpoints.find((e) => e.path.endsWith(GENERATE_PATH));
+      const firstVariant = Object.values(endpoint.systemVariants)[0];
+      assert.equal(firstVariant[0].label, undefined);
+      assert.equal(typeof firstVariant[0].hash, 'string');
+      assert.ok(firstVariant[0].length > 0);
+      assert.equal(endpoint.cache.promptTokens, 120);
+      assert.equal(endpoint.cache.cachedTokens, 80);
+    } finally {
+      await bridge.close();
+      await new Promise((r) => mockUpstream.close(r));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('records Gemini streams without a terminal finish reason as failed instead of 200 without retrying', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bridge-gem-eof-'));
+    const dataDir = path.join(tmpDir, 'data');
+    let truncatedHits = 0;
+    let completeHits = 0;
+    const mockGemini = http.createServer(async (req, res) => {
+      for await (const _ of req) { /* drain */ }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      if (req.url.includes('gem-truncated')) {
+        truncatedHits += 1;
+        res.end(`data: ${JSON.stringify({ candidates: [{ index: 0, content: { role: 'model', parts: [{ text: 'partial' }] } }] })}\n\n`);
+      } else {
+        completeHits += 1;
+        res.end(`data: ${JSON.stringify({ candidates: [{ index: 0, content: { role: 'model', parts: [{ text: 'complete' }] }, finishReason: 'STOP' }] })}\n\n`);
+      }
+    });
+    await new Promise((r) => mockGemini.listen(0, '127.0.0.1', r));
+    const config = validateConfig({
+      listen: '127.0.0.1:0',
+      diagnostics: true,
+      providers: { local: { baseUrl: `http://127.0.0.1:${mockGemini.address().port}` } },
+      models: [
+        { id: 'gem-trunc', label: 'Gem Trunc', provider: 'local', model: 'gem-truncated', protocol: 'gemini', contextTokens: 100000, maxOutputTokens: 8192 },
+        { id: 'gem-ok', label: 'Gem OK', provider: 'local', model: 'gem-complete', protocol: 'gemini', contextTokens: 100000, maxOutputTokens: 8192 },
+      ],
+    });
+    const bridge = await startBridgeServer({ config, dataDir, logger: { error() {} } });
+    try {
+      await assert.rejects(() =>
+        httpRequest(`${bridge.url}${GENERATE_PATH}?alt=sse`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: { model: 'agy-ext-gem-trunc', request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] } },
+        })
+      );
+      assert.equal(truncatedHits, 1);
+
+      const okRes = await httpRequest(`${bridge.url}${GENERATE_PATH}?alt=sse`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: { model: 'agy-ext-gem-ok', request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] } },
+      });
+      assert.equal(okRes.status, 200);
+      assert.ok(okRes.text.includes('complete'));
+      assert.equal(completeHits, 1);
+
+      bridge.diagnostics.flush();
+      const lines = fs.readFileSync(path.join(dataDir, 'external-calls.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      const truncEntry = lines.find((l) => l.model === 'agy-ext-gem-trunc');
+      const okEntry = lines.find((l) => l.model === 'agy-ext-gem-ok');
+      assert.equal(truncEntry.status, 'stream-error');
+      assert.equal(okEntry.status, 200);
+    } finally {
+      await bridge.close();
+      await new Promise((r) => mockGemini.close(r));
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

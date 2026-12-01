@@ -357,13 +357,15 @@ export function assertNoSymlinkBelowRoot(root, targetPath) {
   }
 }
 
+const UNSUPPORTED_DIR_FSYNC_CODES = new Set(['EINVAL', 'EBADF', 'ENOTSUP', 'EOPNOTSUPP', 'EISDIR']);
+
 function fsyncDir(dirPath) {
   let fd;
   try {
     fd = fs.openSync(dirPath, 'r');
     fs.fsyncSync(fd);
-  } catch {
-    // Some filesystems do not support fsync on directories.
+  } catch (exc) {
+    if (!UNSUPPORTED_DIR_FSYNC_CODES.has(exc?.code)) throw exc;
   } finally {
     if (fd !== undefined) {
       try { fs.closeSync(fd); } catch {}
@@ -403,6 +405,7 @@ export function atomicWriteFile(targetPath, content, { mode, dirMode } = {}) {
   const fileMode = mode ?? (st ? st.mode & 0o7777 : 0o644);
 
   let fd;
+  let renamed = false;
   try {
     fd = fs.openSync(tmp, 'wx', fileMode);
     fs.writeFileSync(fd, data);
@@ -414,12 +417,15 @@ export function atomicWriteFile(targetPath, content, { mode, dirMode } = {}) {
       try { fs.chownSync(tmp, st.uid, st.gid); } catch {}
     }
     fs.renameSync(tmp, finalPath);
+    renamed = true;
     fsyncDir(writeRoot);
   } catch (exc) {
     if (fd !== undefined) {
       try { fs.closeSync(fd); } catch {}
     }
-    try { fs.rmSync(tmp, { force: true }); } catch {}
+    if (!renamed) {
+      try { fs.rmSync(tmp, { force: true }); } catch {}
+    }
     throw exc;
   }
 }
@@ -791,18 +797,63 @@ export function collectOwnershipTargets(paths, createdDirs = []) {
   };
 }
 
-function assertSafeBackupLocation(paths) {
+function hasProvenBridgeBackup(paths, currentAsarBuf = null, isHooked = false) {
+  let bakBuf;
+  try {
+    const bakStat = fs.lstatSync(paths.backupAsar);
+    if (bakStat.isSymbolicLink() || !bakStat.isFile()) return false;
+    bakBuf = fs.readFileSync(paths.backupAsar);
+  } catch {
+    return false;
+  }
+  try {
+    const metaStat = fs.lstatSync(paths.backupMeta);
+    if (!metaStat.isSymbolicLink() && metaStat.isFile()) {
+      const meta = JSON.parse(fs.readFileSync(paths.backupMeta, 'utf8'));
+      if (meta?.targetEntry === ASAR_TARGET && meta.sha256 === sha256(bakBuf) && meta.bytes === bakBuf.length) {
+        return true;
+      }
+    }
+  } catch {}
+  return Boolean(currentAsarBuf && isHooked && pairsWithEntryLevel(bakBuf, currentAsarBuf));
+}
+
+function assertSafeBackupLocation(paths, currentAsarBuf = null, isHooked = false) {
   const backupAbs = path.resolve(paths.backupDir);
   const homeAbs = paths.account?.home ? path.resolve(paths.account.home) : null;
   if (homeAbs && backupAbs.startsWith(homeAbs + path.sep)) {
     const realHome = fs.realpathSync(homeAbs);
-    const relFromHome = path.relative(homeAbs, backupAbs);
-    assertNoSymlinkBelowRoot(realHome, path.join(realHome, relFromHome));
+    assertNoSymlinkBelowRoot(realHome, path.join(realHome, path.relative(homeAbs, backupAbs)));
+  }
+  let st = null;
+  try {
+    st = fs.lstatSync(backupAbs);
+  } catch (exc) {
+    if (exc.code !== 'ENOENT') throw exc;
+  }
+  if (!st) return;
+  if (st.isSymbolicLink()) throw new PatchError(`refusing to use symbolic link as backup directory: ${backupAbs}`, 3);
+  if (!st.isDirectory()) throw new PatchError(`backup path is not a directory: ${backupAbs}`, 3);
+  const entries = fs.readdirSync(backupAbs);
+  if (entries.length === 0) return;
+  const foreign = entries.find(
+    (name) => name !== 'app.asar.orig' && name !== 'app.asar.orig.json' && !name.startsWith('app.asar.orig.unusable-')
+  );
+  if (foreign !== undefined) {
+    throw new PatchError(
+      `refusing to use non-dedicated directory ${backupAbs} as backup directory (contains unrelated entry "${foreign}"); pass a dedicated subdirectory via --backup-dir`,
+      3
+    );
+  }
+  if (!hasProvenBridgeBackup(paths, currentAsarBuf, isHooked)) {
+    throw new PatchError(
+      `refusing to modify existing directory ${backupAbs}: cannot verify antigravity-bridge backup ownership; pass a dedicated subdirectory via --backup-dir`,
+      3
+    );
   }
 }
 
 function ensurePrivateBackupDir(paths) {
-  assertSafeBackupLocation(paths);
   const backupAbs = path.resolve(paths.backupDir);
   const missing = findMissingAncestors(backupAbs);
   const dataParent = path.resolve(path.dirname(backupAbs));
@@ -811,48 +862,12 @@ function ensurePrivateBackupDir(paths) {
       dir === backupAbs || (dir === dataParent && path.basename(dir) === 'antigravity-bridge');
     const mode = isBridgePrivate ? 0o700 : 0o755;
     fs.mkdirSync(dir, { mode });
-    try { fs.chmodSync(dir, mode); } catch {}
+    fs.chmodSync(dir, mode);
   }
   if (!missing.includes(backupAbs)) {
-    fs.mkdirSync(backupAbs, { recursive: true, mode: 0o700 });
-    try { fs.chmodSync(backupAbs, 0o700); } catch {}
+    fs.chmodSync(backupAbs, 0o700);
   }
   return missing;
-}
-
-function chownTreeNoFollow(rootDir, uid, gid, chownFn) {
-  let rootStat;
-  try {
-    rootStat = fs.lstatSync(rootDir);
-  } catch {
-    return;
-  }
-  if (rootStat.isSymbolicLink()) return;
-  const stack = [rootDir];
-  while (stack.length) {
-    const cur = stack.pop();
-    let st;
-    try {
-      st = fs.lstatSync(cur);
-    } catch {
-      continue;
-    }
-    if (st.isSymbolicLink()) continue;
-    try {
-      chownFn(cur, uid, gid);
-    } catch {}
-    if (st.isDirectory()) {
-      let entries;
-      try {
-        entries = fs.readdirSync(cur);
-      } catch {
-        continue;
-      }
-      for (const name of entries) {
-        stack.push(path.join(cur, name));
-      }
-    }
-  }
 }
 
 export function reclaimBackupOwnership(
@@ -863,18 +878,31 @@ export function reclaimBackupOwnership(
   if (uid !== 0 || !paths.account?.user) return null;
   const { parentTargets, recursiveTarget } = collectOwnershipTargets(paths, createdDirs);
   if (!parentTargets.length && !recursiveTarget) return null;
-  for (const dir of parentTargets) {
-    try {
-      const st = fs.lstatSync(dir);
-      if (!st.isSymbolicLink()) {
+  let updated = false;
+  try {
+    for (const dir of parentTargets) {
+      if (!fs.lstatSync(dir).isSymbolicLink()) {
         chownSync(dir, paths.account.uid, paths.account.gid);
+        updated = true;
       }
-    } catch {}
+    }
+    if (recursiveTarget) {
+      const dirStat = fs.lstatSync(recursiveTarget);
+      const owned = createdDirs.some((d) => path.resolve(d) === recursiveTarget) || hasProvenBridgeBackup(paths);
+      if (!dirStat.isSymbolicLink() && dirStat.isDirectory() && owned) {
+        chownSync(recursiveTarget, paths.account.uid, paths.account.gid);
+        updated = true;
+        for (const entryPath of [paths.backupAsar, paths.backupMeta]) {
+          if (!fs.existsSync(entryPath)) continue;
+          const st = fs.lstatSync(entryPath);
+          if (!st.isSymbolicLink() && st.isFile()) chownSync(entryPath, paths.account.uid, paths.account.gid);
+        }
+      }
+    }
+  } catch (exc) {
+    throw new PatchError(`failed to update backup ownership for ${paths.account.user}: ${exc.message}`, 1);
   }
-  if (recursiveTarget) {
-    chownTreeNoFollow(recursiveTarget, paths.account.uid, paths.account.gid, chownSync);
-  }
-  return paths.account.user;
+  return updated ? paths.account.user : null;
 }
 
 function quarantineBackup(paths, reason, stderr = process.stderr) {
@@ -900,7 +928,7 @@ function quarantineBackup(paths, reason, stderr = process.stderr) {
 }
 
 export function ensurePairedBackup(paths, currentAsarBuf, isHooked, { stderr = process.stderr } = {}) {
-  assertSafeBackupLocation(paths);
+  assertSafeBackupLocation(paths, currentAsarBuf, isHooked);
   const currentDigest = sha256(currentAsarBuf);
 
   if (fs.existsSync(paths.backupAsar)) {
@@ -1009,10 +1037,11 @@ export function runPatchOrSync(
   const src = asarEntryText(asar, ASAR_TARGET);
   const isHooked = src.includes(ENV_VAR);
 
-  // Validate syntax & patchability in memory before touching disk.
+  // Validate syntax, patchability & backup location in memory before touching disk.
   const { buf: nextAsar, changed } = patchAsarBuffer(asarBuf, ENV_VAR);
   const patchedParsed = readAsar(nextAsar);
   verifyEntryIntegrity(patchedParsed, ASAR_TARGET);
+  assertSafeBackupLocation(paths, asarBuf, isHooked);
 
   if (opts.dryRun) {
     if (fs.existsSync(paths.backupAsar)) {
@@ -1053,22 +1082,15 @@ export function runPatchOrSync(
   }
 
   ensureWritableAsar(paths.asar, uid);
-  let bak = null;
-  let owned = null;
-  try {
-    bak = ensurePairedBackup(paths, asarBuf, isHooked, { stderr });
+  const bak = ensurePairedBackup(paths, asarBuf, isHooked, { stderr });
+  const owned = reclaimBackupOwnership(paths, bak.createdDirs, { uid, chownSync });
 
-    if (changed) {
-      const nowStat = fs.statSync(paths.asar);
-      if (nowStat.ino !== asarStat.ino || nowStat.mtimeMs !== asarStat.mtimeMs) {
-        throw new PatchError('app.asar changed on disk during operation (concurrent upgrade?); aborted', 3);
-      }
-      atomicWriteFile(paths.asar, nextAsar);
+  if (changed) {
+    const nowStat = fs.statSync(paths.asar);
+    if (nowStat.ino !== asarStat.ino || nowStat.mtimeMs !== asarStat.mtimeMs) {
+      throw new PatchError('app.asar changed on disk during operation (concurrent upgrade?); aborted', 3);
     }
-  } finally {
-    if (bak || fs.existsSync(paths.backupDir)) {
-      owned = reclaimBackupOwnership(paths, bak?.createdDirs || [], { uid, chownSync });
-    }
+    atomicWriteFile(paths.asar, nextAsar);
   }
 
   if (!opts.quiet) {

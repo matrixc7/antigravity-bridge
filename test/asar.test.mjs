@@ -565,4 +565,190 @@ describe('ASAR append-only patcher, lifecycle, layering & root audit', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('propagates directory fsync I/O errors during patch without reporting completion', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bridge-dir-eio-'));
+    const origFsync = fs.fsyncSync;
+    try {
+      const installDir = path.join(tmpDir, 'Antigravity');
+      const resourcesDir = path.join(installDir, 'resources');
+      const backupDir = path.join(tmpDir, 'backup');
+      fs.mkdirSync(resourcesDir, { recursive: true });
+      const stock = buildSyntheticAsar({ [ASAR_TARGET]: STOCK_LS_DEFAULTS, [UIPATCH_TARGET]: STOCK_LANGUAGE_SERVER });
+      fs.writeFileSync(path.join(resourcesDir, 'app.asar'), stock);
+
+      let injected = false;
+      fs.fsyncSync = (fd) => {
+        if (!injected && fs.fstatSync(fd).isDirectory() && fs.existsSync(path.join(backupDir, 'app.asar.orig.json'))) {
+          injected = true;
+          throw Object.assign(new Error('simulated directory EIO'), { code: 'EIO' });
+        }
+        return origFsync(fd);
+      };
+      const logs = [];
+      assert.throws(
+        () => runPatchOrSync({ installDir, backupDir }, { mode: 'patch', out: (l) => logs.push(l) }),
+        (err) => err.code === 'EIO'
+      );
+      assert.equal(injected, true);
+      assert.equal(logs.some((l) => l.includes('Done.')), false);
+      assert.equal(sha256(fs.readFileSync(path.join(backupDir, 'app.asar.orig'))), sha256(stock));
+    } finally {
+      fs.fsyncSync = origFsync;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses existing non-dedicated backup directory without modifying unrelated files or permissions', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bridge-shared-bak-'));
+    try {
+      const installDir = path.join(tmpDir, 'Antigravity');
+      const resourcesDir = path.join(installDir, 'resources');
+      const sharedDir = path.join(tmpDir, 'shared-dir');
+      const aliceHome = path.join(tmpDir, 'home', 'alice');
+      fs.mkdirSync(resourcesDir, { recursive: true });
+      fs.mkdirSync(sharedDir, { mode: 0o750 });
+      fs.chmodSync(sharedDir, 0o750);
+      fs.mkdirSync(aliceHome, { recursive: true });
+
+      const unrelated = path.join(sharedDir, 'other.asar');
+      fs.writeFileSync(unrelated, 'keep-me', 'utf8');
+      const stock = buildSyntheticAsar({ [ASAR_TARGET]: STOCK_LS_DEFAULTS, [UIPATCH_TARGET]: STOCK_LANGUAGE_SERVER });
+      const asarFile = path.join(resourcesDir, 'app.asar');
+      fs.writeFileSync(asarFile, stock);
+
+      const chownCalls = [];
+      assert.throws(
+        () =>
+          runPatchOrSync(
+            { installDir, backupDir: sharedDir },
+            {
+              mode: 'patch',
+              out: () => {},
+              uid: 0,
+              env: { SUDO_USER: 'alice' },
+              homedir: aliceHome,
+              lookupPasswd: () => `alice:x:1000:1000:Alice:${aliceHome}:/bin/bash`,
+              chownSync: (p) => chownCalls.push(p),
+            }
+          ),
+        (err) => err instanceof PatchError && err.exitCode === 3 && /non-dedicated/.test(err.message)
+      );
+      assert.equal(fs.statSync(sharedDir).mode & 0o777, 0o750);
+      assert.equal(fs.readFileSync(unrelated, 'utf8'), 'keep-me');
+      assert.equal(chownCalls.length, 0);
+      assert.equal(sha256(fs.readFileSync(asarFile)), sha256(stock));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('aborts patch without replacing app.asar when required backup ownership update fails', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bridge-chown-fail-'));
+    try {
+      const installDir = path.join(tmpDir, 'Antigravity');
+      const resourcesDir = path.join(installDir, 'resources');
+      const aliceHome = path.join(tmpDir, 'home', 'alice');
+      fs.mkdirSync(resourcesDir, { recursive: true });
+      fs.mkdirSync(aliceHome, { recursive: true });
+
+      const stock = buildSyntheticAsar({ [ASAR_TARGET]: STOCK_LS_DEFAULTS, [UIPATCH_TARGET]: STOCK_LANGUAGE_SERVER });
+      const asarFile = path.join(resourcesDir, 'app.asar');
+      fs.writeFileSync(asarFile, stock);
+
+      const logs = [];
+      assert.throws(
+        () =>
+          runPatchOrSync(
+            { installDir },
+            {
+              mode: 'patch',
+              out: (l) => logs.push(l),
+              uid: 0,
+              env: { SUDO_USER: 'alice' },
+              homedir: aliceHome,
+              lookupPasswd: () => `alice:x:1000:1000:Alice:${aliceHome}:/bin/bash`,
+              chownSync: (p) => {
+                if (p.endsWith(`${path.sep}backup`)) {
+                  throw Object.assign(new Error('simulated chown EIO'), { code: 'EIO' });
+                }
+              },
+            }
+          ),
+        (err) => err instanceof PatchError && err.exitCode === 1
+      );
+      assert.equal(sha256(fs.readFileSync(asarFile)), sha256(stock));
+      assert.equal(logs.some((l) => l.includes('assigned backup') || l.includes('Done.')), false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses unverified app.asar.orig in existing backup directory while allowing empty install, verified upgrade, and restore', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bridge-unverified-orig-'));
+    try {
+      const installDir = path.join(tmpDir, 'Antigravity');
+      const resourcesDir = path.join(installDir, 'resources');
+      const manualDir = path.join(tmpDir, 'manual-backup');
+      const aliceHome = path.join(tmpDir, 'home', 'alice');
+      fs.mkdirSync(resourcesDir, { recursive: true });
+      fs.mkdirSync(manualDir, { mode: 0o750 });
+      fs.chmodSync(manualDir, 0o750);
+      fs.mkdirSync(aliceHome, { recursive: true });
+
+      const oldBuild = buildSyntheticAsar({
+        [ASAR_TARGET]: STOCK_LS_DEFAULTS,
+        [UIPATCH_TARGET]: STOCK_LANGUAGE_SERVER,
+        'package.json': '{"version":"old"}',
+      });
+      const currentBuild = buildSyntheticAsar({
+        [ASAR_TARGET]: STOCK_LS_DEFAULTS,
+        [UIPATCH_TARGET]: STOCK_LANGUAGE_SERVER,
+        'package.json': '{"version":"current"}',
+      });
+      const upgradedBuild = buildSyntheticAsar({
+        [ASAR_TARGET]: STOCK_LS_DEFAULTS,
+        [UIPATCH_TARGET]: STOCK_LANGUAGE_SERVER,
+        'package.json': '{"version":"upgraded"}',
+      });
+
+      const manualOrig = path.join(manualDir, 'app.asar.orig');
+      fs.writeFileSync(manualOrig, oldBuild, { mode: 0o640 });
+      fs.chmodSync(manualOrig, 0o640);
+      const asarFile = path.join(resourcesDir, 'app.asar');
+      fs.writeFileSync(asarFile, currentBuild);
+
+      const chownCalls = [];
+      const sudoOpts = {
+        out: () => {},
+        uid: 0,
+        env: { SUDO_USER: 'alice' },
+        homedir: aliceHome,
+        lookupPasswd: () => `alice:x:1000:1000:Alice:${aliceHome}:/bin/bash`,
+        chownSync: (p) => chownCalls.push(p),
+      };
+      for (const dryRun of [true, false]) {
+        assert.throws(
+          () => runPatchOrSync({ installDir, backupDir: manualDir, dryRun }, { mode: 'patch', ...sudoOpts }),
+          (err) => err instanceof PatchError && err.exitCode === 3 && /--backup-dir/.test(err.message)
+        );
+      }
+      assert.equal(sha256(fs.readFileSync(manualOrig)), sha256(oldBuild));
+      assert.equal(fs.statSync(manualDir).mode & 0o777, 0o750);
+      assert.equal(fs.statSync(manualOrig).mode & 0o777, 0o640);
+      assert.equal(chownCalls.length, 0);
+      assert.equal(sha256(fs.readFileSync(asarFile)), sha256(currentBuild));
+
+      // Normal controls: empty dir first install -> verified upgrade sync -> restore exact digest.
+      const emptyDir = path.join(tmpDir, 'empty-dedicated');
+      fs.mkdirSync(emptyDir, { mode: 0o750 });
+      assert.equal(runPatchOrSync({ installDir, backupDir: emptyDir }, { mode: 'patch', out: () => {} }), 0);
+      fs.writeFileSync(asarFile, upgradedBuild);
+      assert.equal(runPatchOrSync({ installDir, backupDir: emptyDir }, { mode: 'sync', out: () => {} }), 0);
+      assert.equal(runRestore({ installDir, backupDir: emptyDir }, { out: () => {} }), 0);
+      assert.equal(sha256(fs.readFileSync(asarFile)), sha256(upgradedBuild));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

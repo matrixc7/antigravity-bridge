@@ -4,6 +4,7 @@ import path from 'node:path';
 
 export const PLACEHOLDER_SIGNATURE = 'skip_thought_signature_validator';
 export const MAX_ENTRIES = 5000;
+const AMBIGUOUS_CALL = Symbol('ambiguous-call');
 
 function writePrivateJsonAtomic(filePath, data) {
   const dir = path.dirname(filePath);
@@ -34,12 +35,8 @@ function sha256Hex(value) {
   return crypto.createHash('sha256').update(value).digest('hex');
 }
 
-function callKeys(call, scope) {
-  const digest = sha256Hex(JSON.stringify([call.name, call.args ?? {}]));
-  return [
-    call.id && `${scope}|id:${call.id}`,
-    `${scope}|call:${digest}`,
-  ].filter(Boolean);
+function callDigestKey(call, scope) {
+  return `${scope}|call:${sha256Hex(JSON.stringify([call.name, call.args ?? {}]))}`;
 }
 
 function thoughtKeysForConceal(part, scope, { turnThoughtText = '', turnAssistantText = '' } = {}) {
@@ -84,29 +81,41 @@ function thoughtKeysForReveal(part, scope, { contentThoughtText = '', contentAss
  * Outgoing chunks only expose Google's documented sentinel
  * `skip_thought_signature_validator`, while real provider signatures (OpenAI
  * encrypted reasoning, Anthropic signed thinking blocks, or third-party Gemini
- * thoughtSignature tokens) are persisted locally in a scoped LRU table (0600)
- * and restored only when replaying to the matching scope.
+ * thoughtSignature tokens) stay strictly in-process in a scoped LRU table and
+ * are restored only when replaying to the matching scope. Any legacy on-disk
+ * file from an older run is loaded once at startup and atomically cleared to
+ * `[]` (`0600`) so assistant text and tool arguments are never persisted.
  */
 export class SignatureStore {
   constructor(filePath, { maxEntries = MAX_ENTRIES, logger = console } = {}) {
-    this.file = filePath || null;
     this.maxEntries = maxEntries;
     this.logger = logger;
     this.entries = new Map();
-    if (this.file && fs.existsSync(this.file)) {
+    if (filePath && fs.existsSync(filePath)) {
+      let rawText = '';
       try {
-        const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+        rawText = fs.readFileSync(filePath, 'utf8');
+        const parsed = JSON.parse(rawText);
         if (Array.isArray(parsed)) {
           for (const item of parsed) {
             if (Array.isArray(item) && typeof item[0] === 'string' && typeof item[1] === 'string') {
-              this.entries.set(item[0], item[1]);
+              this._put(item[0], item[1]);
             }
           }
         }
       } catch (err) {
         this.logger?.error?.(
-          `[antigravity-bridge] Failed to read signature store ${this.file} (${err.message}); starting fresh.`
+          `[antigravity-bridge] Failed to read legacy signature store ${filePath} (${err.message}); starting fresh.`
         );
+      }
+      if (rawText.trim() !== '[]') {
+        try {
+          writePrivateJsonAtomic(filePath, []);
+        } catch (err) {
+          this.logger?.error?.(
+            `[antigravity-bridge] Failed to clear legacy signature store ${filePath}: ${err.message}`
+          );
+        }
       }
     }
   }
@@ -148,9 +157,11 @@ export class SignatureStore {
     for (const part of parts || []) {
       if (part.functionCall) {
         if (part.thoughtSignature && part.thoughtSignature !== PLACEHOLDER_SIGNATURE) {
-          for (const key of callKeys(part.functionCall, scope)) {
-            this._put(key, part.thoughtSignature);
+          if (part.functionCall.id) {
+            this._put(`${scope}|id:${part.functionCall.id}`, part.thoughtSignature);
           }
+          const dKey = callDigestKey(part.functionCall, scope);
+          this._put(dKey, this.entries.has(dKey) ? AMBIGUOUS_CALL : part.thoughtSignature);
           changed = true;
         }
         part.thoughtSignature = PLACEHOLDER_SIGNATURE;
@@ -174,6 +185,16 @@ export class SignatureStore {
    * with `PLACEHOLDER_SIGNATURE` so cross-model histories remain valid.
    */
   reveal(contents, scope = 'default', { replaceForeignWithPlaceholder = false } = {}) {
+    const digestCounts = new Map();
+    for (const content of contents || []) {
+      for (const part of content.parts || []) {
+        if (part.functionCall) {
+          const dKey = callDigestKey(part.functionCall, scope);
+          digestCounts.set(dKey, (digestCounts.get(dKey) || 0) + 1);
+        }
+      }
+    }
+
     for (const content of contents || []) {
       const contentParts = content.parts || [];
       const contentThoughtText = contentParts
@@ -187,9 +208,17 @@ export class SignatureStore {
       for (const part of contentParts) {
         if (part.functionCall) {
           if (part.thoughtSignature === PLACEHOLDER_SIGNATURE) {
-            const foundKey = callKeys(part.functionCall, scope).find((item) => this.entries.has(item));
-            if (foundKey) {
-              part.thoughtSignature = this._get(foundKey);
+            let found;
+            if (part.functionCall.id) {
+              found = this._get(`${scope}|id:${part.functionCall.id}`);
+            } else {
+              const dKey = callDigestKey(part.functionCall, scope);
+              if (digestCounts.get(dKey) === 1) {
+                found = this._get(dKey);
+              }
+            }
+            if (typeof found === 'string') {
+              part.thoughtSignature = found;
             } else if (!replaceForeignWithPlaceholder) {
               delete part.thoughtSignature;
             }
@@ -219,12 +248,6 @@ export class SignatureStore {
   save() {
     while (this.entries.size > this.maxEntries) {
       this.entries.delete(this.entries.keys().next().value);
-    }
-    if (!this.file) return;
-    try {
-      writePrivateJsonAtomic(this.file, [...this.entries]);
-    } catch (err) {
-      this.logger?.error?.(`[antigravity-bridge] Unable to persist signature store: ${err.message}`);
     }
   }
 }

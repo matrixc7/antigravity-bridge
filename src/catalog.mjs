@@ -110,12 +110,13 @@ export class SlotTable {
   assign(ids, reserved = []) {
     const reservedSet = new Set(reserved);
     const activeSet = new Set(ids);
+    const nextSlots = { ...this.slots };
     const assignedThisPass = new Set();
     let changed = false;
 
     // Preserve existing non-conflicting bindings first.
     for (const id of ids) {
-      const existing = this.slots[id];
+      const existing = nextSlots[id];
       if (
         Number.isInteger(existing) &&
         existing >= SLOT_FIRST &&
@@ -127,10 +128,10 @@ export class SlotTable {
       }
     }
 
-    const persistedUsed = new Set(Object.values(this.slots));
+    const persistedUsed = new Set(Object.values(nextSlots));
 
     for (const id of ids) {
-      const existing = this.slots[id];
+      const existing = nextSlots[id];
       if (
         Number.isInteger(existing) &&
         existing >= SLOT_FIRST &&
@@ -139,7 +140,7 @@ export class SlotTable {
         assignedThisPass.has(existing)
       ) {
         // Check that no earlier id in `ids` took the same duplicate slot
-        const ownerIdx = ids.findIndex((other) => this.slots[other] === existing);
+        const ownerIdx = ids.findIndex((other) => nextSlots[other] === existing);
         if (ownerIdx === ids.indexOf(id)) continue;
       }
 
@@ -160,10 +161,10 @@ export class SlotTable {
 
       // Second pass: recycle slots held only by inactive (removed) model IDs.
       if (chosen < 0) {
-        const inactiveEntries = Object.entries(this.slots).filter(([oldId]) => !activeSet.has(oldId));
+        const inactiveEntries = Object.entries(nextSlots).filter(([oldId]) => !activeSet.has(oldId));
         for (const [oldId, oldNum] of inactiveEntries) {
           if (!reservedSet.has(oldNum) && !assignedThisPass.has(oldNum)) {
-            delete this.slots[oldId];
+            delete nextSlots[oldId];
             persistedUsed.delete(oldNum);
             chosen = oldNum;
             break;
@@ -177,14 +178,15 @@ export class SlotTable {
         );
       }
 
-      this.slots[id] = chosen;
+      nextSlots[id] = chosen;
       assignedThisPass.add(chosen);
       persistedUsed.add(chosen);
       changed = true;
     }
 
-    if (changed && this.file) {
-      writePrivateJsonAtomic(this.file, this.slots);
+    if (changed) {
+      if (this.file) writePrivateJsonAtomic(this.file, nextSlots);
+      this.slots = nextSlots;
     }
     return Object.fromEntries(ids.map((id) => [id, this.slots[id]]));
   }

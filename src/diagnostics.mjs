@@ -2,8 +2,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const HEADING = /^#{1,4} [A-Za-z][A-Za-z0-9 _/-]{0,60}$/;
-const TAG = /^<\/?([a-z][a-z0-9_-]{0,40})>/;
 const MAX_VARIANTS = 16;
 const MAX_CALLS = 200;
 
@@ -15,23 +13,12 @@ export function digest(...values) {
   return hash.digest('hex').slice(0, 16);
 }
 
-function labelOf(paragraph) {
-  const first = paragraph.trimStart().split('\n', 1)[0].trim();
-  if (HEADING.test(first)) return first;
-  return first.match(TAG)?.[0];
-}
-
 export function systemSections(systemInstruction) {
   const text = (systemInstruction?.parts || []).map((part) => part.text || '').join('\n\n');
   return text
     .split(/\n\s*\n/)
     .filter((paragraph) => paragraph.trim())
-    .map((paragraph) => {
-      const section = { hash: digest(paragraph).slice(0, 8), length: paragraph.length };
-      const label = labelOf(paragraph);
-      if (label) section.label = label;
-      return section;
-    });
+    .map((paragraph) => ({ hash: digest(paragraph).slice(0, 8), length: paragraph.length }));
 }
 
 export function toolList(tools) {

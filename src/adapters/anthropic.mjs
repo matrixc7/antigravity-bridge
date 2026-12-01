@@ -6,6 +6,7 @@ import {
   postStream,
   responseChunk,
   sseEvents,
+  streamError,
   toolsFor,
 } from '../wire.mjs';
 
@@ -439,7 +440,7 @@ export async function generateAnthropic({
     },
     { fetch: customFetch, upstreamProxy, env, tlsOptions, delay: retryDelay, logger }
   );
-  if (!response.ok) throw await httpError(response);
+  if (!response.ok) throw await httpError(response, 'anthropic');
   if (!response.body) throw new Error('The model provider returned an empty response');
 
   const blocks = new Map();
@@ -488,8 +489,7 @@ export async function generateAnthropic({
     }
     const type = event.type || sse.event;
     if (type === 'error') {
-      const detail = event.error?.message || event.message || JSON.stringify(event);
-      throw new Error(`Anthropic stream error: ${String(detail).slice(0, 500)}`);
+      throw streamError('anthropic', event.error || event);
     }
     if (type === 'message_start') {
       mergeUsage(event.message?.usage);

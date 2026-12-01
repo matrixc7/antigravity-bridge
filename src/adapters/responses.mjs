@@ -5,6 +5,7 @@ import {
   postStream,
   responseChunk,
   sseData,
+  streamError,
   toolsFor,
 } from '../wire.mjs';
 
@@ -227,7 +228,7 @@ function toolParts(output) {
       continue;
     }
     if (item.type !== 'function_call') {
-      throw new Error(`Unsupported Responses output item: ${item.type}`);
+      throw new Error('Unsupported Responses output item');
     }
     if (!item.call_id || !item.name) {
       throw new Error('Responses API returned an incomplete function call');
@@ -297,9 +298,7 @@ async function emitCompleted(
   ) {
     reason = 'SAFETY';
   } else {
-    throw new Error(
-      `Responses API did not complete: ${responseObj.incomplete_details?.reason || responseObj.status}`
-    );
+    throw new Error('Responses API did not complete');
   }
   await onChunk(responseChunk(parts, reason));
   const usage = responseObj.usage;
@@ -358,7 +357,7 @@ export async function generateResponses({
     },
     { fetch: customFetch, upstreamProxy, env, tlsOptions, delay: retryDelay, logger }
   );
-  if (!response.ok) throw await httpError(response);
+  if (!response.ok) throw await httpError(response, 'responses');
   if (!response.body) throw new Error('The model provider returned an empty response');
 
   let finished = false;
@@ -441,10 +440,7 @@ export async function generateResponses({
       completed = event.response;
       finished = true;
     } else if (event.type === 'response.failed' || event.type === 'error') {
-      const errObj = event.error || event.response?.error || event;
-      const detail =
-        [errObj?.code, errObj?.message].filter(Boolean).join(': ') || JSON.stringify(event);
-      throw new Error(`Responses API error${detail ? `: ${detail.slice(0, 500)}` : ''}`);
+      throw streamError('responses', event.error || event.response?.error || event);
     }
   }
   if (!finished) throw new Error('The model stream ended before a finish event');

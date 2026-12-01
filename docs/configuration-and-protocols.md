@@ -150,14 +150,14 @@
 
 - **工具结果队列配对**：Antigravity `language_server` 常将 `functionResponse` 放在 `role: "model"` 消息中，且有时丢弃 `call.id`。桥接层不按 `role` 过滤，统一维护待回执队列（有 `id` 精确匹配 `id`，无 `id` 按 `name` 先进先出匹配），并保留工具返回中附带的多模态图片块。
 - **JSON Schema 清洗**：将 Gemini 大写 `type`（如 `"OBJECT"`、`"STRING"`）递归转为标准小写，并将字符串编码的 `minItems`、`maxItems`、`minLength`、`maxLength`、`minProperties`、`maxProperties` 转为整数。
-- **跨模型推理签名隔离**：所有外发至 `language_server` 的非占位 `thoughtSignature` 均被替换为 Google 文档约定的 `skip_thought_signature_validator`，真实签名按 `protocol:provider:model` 作用域持久化保存在 `~/.local/share/antigravity-bridge/signatures.json`（权限 `0600`，LRU 上限 5000 条）。同一会话内切换不同供应商或官方模型时，不会因外来签名校验失败而报错。
-- **瞬态重试与防重复计费**：仅在尚未收到任何 HTTP 响应前的底层网络错误（如 `ECONNRESET`、`ETIMEDOUT`）执行最多 3 次指数退避重试（1s / 2s / 4s）；拒绝 HTTP 重定向；一旦上游返回非 2xx 状态码或流已开始传输，绝不重试，并向 `language_server` 返回非重试状态码 `400`，避免客户端重复发单造成二次计费。
+- **跨模型推理签名隔离**：所有外发至 `language_server` 的非占位 `thoughtSignature` 均被替换为 Google 文档约定的 `skip_thought_signature_validator`，真实签名按 `protocol:provider:model` 作用域保存在进程内 LRU 表中（上限 5000 条），不写入磁盘，避免助手正文与工具参数经由回放封包落盘。若启动时检测到旧版遗留的 `~/.local/share/antigravity-bridge/signatures.json`，桥接层会读入内存后立即以空表原子重写（`0600`），此后不再落盘。进程重启后不可用的历史签名按各协议既有降级路径处理（Responses 回落为无加密推理与合成工具 ID、Anthropic 在活跃工具链缺签名时自动省略思考、Gemini 保持 `skip_thought_signature_validator`），不宣称跨重启等价。
+- **瞬态重试与防重复计费**：仅在尚未收到任何 HTTP 响应前的底层网络错误（如 `ECONNRESET`、`ETIMEDOUT`）执行最多 3 次指数退避重试（1s / 2s / 4s）；拒绝 HTTP 重定向；一旦上游返回非 2xx 状态码，绝不重试并向 `language_server` 返回非重试状态码 `400`，避免客户端重复发单造成二次计费；若响应头已发出后发生流中断或上游未送生成终态，同样绝不重试，直接中止下游流并将本次状态记为 `stream-error`。
 
 ### 3.2 `responses`（OpenAI Responses 原生协议）
 
 - 端点：`POST <baseUrl>/v1/responses`。
 - 关键参数：`store: false`、`stream: true`、`parallel_tool_calls`（默认 `false`）、`include: ["reasoning.encrypted_content"]`、`prompt_cache_key`、以及按会话派生的 `session-id` 请求头。
-- 推理配置：当档位不为 `none` 时发送 `reasoning: { effort, summary: "auto" }`，将 `response.reasoning_summary_text.delta` 映射为前端可折叠的思考流；加密推理块与关联消息前缀经本地 `SignatureStore` 隔离后在下一轮原样回放。
+- 推理配置：当档位不为 `none` 时发送 `reasoning: { effort, summary: "auto" }`，将 `response.reasoning_summary_text.delta` 映射为前端可折叠的思考流；加密推理块与关联消息前缀经进程内 `SignatureStore` 隔离后在同进程下一轮原样回放。
 - `PromptStability` 缓存防击穿：
   - Antigravity 在 Plan 模式与 Execute 模式之间切换时会增删个别工具并微调系统提示词段落，容易击穿前缀缓存。
   - 开启 `promptStability` 后，桥接层为每个模型持久化维护按首次出现顺序排列的工具超集（14 天 TTL），并通过 `tool_choice: { type: "allowed_tools", ... }` 限定本轮实际可调用的子集。

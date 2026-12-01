@@ -6,6 +6,7 @@ import {
   postStream,
   responseChunk,
   sseData,
+  streamError,
   toolsFor,
 } from '../wire.mjs';
 
@@ -94,7 +95,7 @@ function finishReasonFor(reason) {
   if (reason === 'stop' || reason === 'tool_calls' || reason === 'function_call') return 'STOP';
   if (reason === 'length') return 'MAX_TOKENS';
   if (reason === 'content_filter') return 'SAFETY';
-  throw new Error(`Unsupported model finish reason: ${reason}`);
+  throw new Error('Unsupported model finish reason');
 }
 
 function toolParts(calls) {
@@ -159,7 +160,7 @@ export async function generateChat({
     },
     { fetch: customFetch, upstreamProxy, env, tlsOptions, delay: retryDelay, logger }
   );
-  if (!response.ok) throw await httpError(response);
+  if (!response.ok) throw await httpError(response, 'chat');
   if (!response.body) throw new Error('The model provider returned an empty response');
 
   const calls = new Map();
@@ -173,8 +174,7 @@ export async function generateChat({
       throw new Error('The model provider returned invalid Chat Completions SSE JSON');
     }
     if (event.error) {
-      const detail = event.error?.message || JSON.stringify(event.error);
-      throw new Error(`Chat Completions stream error: ${String(detail).slice(0, 500)}`);
+      throw streamError('chat', event.error);
     }
     const choice = event.choices?.find((item) => item.index === 0 || item.index == null);
     if (choice) {

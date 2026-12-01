@@ -244,4 +244,26 @@ describe('catalog SlotTable, fetchAvailableModels & listExperiments', () => {
       executors: [],
     });
   });
+
+  it('does not publish unpersisted slots after a transient slot-file write failure', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bridge-slot-fail-'));
+    const dataDir = path.join(tmpDir, 'data');
+    fs.mkdirSync(dataDir, { mode: 0o700 });
+    const file = path.join(dataDir, 'slots.json');
+    try {
+      const table = new SlotTable(file, { logger: { error() {} } });
+      fs.chmodSync(dataDir, 0o500);
+      assert.throws(() => table.assign(['agy-ext-alpha'], []), /EACCES|EPERM/);
+      assert.equal(fs.existsSync(file), false);
+
+      fs.chmodSync(dataDir, 0o700);
+      const assigned = table.assign(['agy-ext-alpha'], []);
+      assert.equal(assigned['agy-ext-alpha'], SLOT_FIRST);
+      assert.equal(fs.existsSync(file), true);
+      assert.equal(new SlotTable(file, { logger: { error() {} } }).assign(['agy-ext-alpha'], [])['agy-ext-alpha'], SLOT_FIRST);
+    } finally {
+      try { fs.chmodSync(dataDir, 0o700); } catch {}
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
